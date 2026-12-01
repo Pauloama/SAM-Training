@@ -1,105 +1,139 @@
-const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
+const API_ORIGIN = (import.meta.env.VITE_API_ORIGIN || '').replace(/\/+$/, '');
+const API_BASE = import.meta.env.VITE_API_URL || `${API_ORIGIN}/api`;
+const TOKEN_KEY = 'sam3_fintech_jwt';
+
+export const authStorage = {
+  getToken: () => sessionStorage.getItem(TOKEN_KEY),
+  setToken: (token) => sessionStorage.setItem(TOKEN_KEY, token),
+  clearToken: () => sessionStorage.removeItem(TOKEN_KEY),
+};
+
+export function resolveAssetUrl(relativeOrAbsoluteUrl) {
+  if (!relativeOrAbsoluteUrl) return '';
+  if (relativeOrAbsoluteUrl.startsWith('http://') || relativeOrAbsoluteUrl.startsWith('https://') || relativeOrAbsoluteUrl.startsWith('data:')) {
+    return relativeOrAbsoluteUrl;
+  }
+  return `${API_ORIGIN}${relativeOrAbsoluteUrl.startsWith('/') ? '' : '/'}${relativeOrAbsoluteUrl}`;
+}
+
+export function getHubUrl(path = '/hubs/training') {
+  return `${API_ORIGIN}${path}`;
+}
+
+async function apiFetch(url, options = {}) {
+  const token = authStorage.getToken();
+  const headers = new Headers(options.headers || {});
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+
+  const res = await fetch(url, { ...options, headers });
+  if (res.status === 401) {
+    authStorage.clearToken();
+    window.dispatchEvent(new CustomEvent('sam3:unauthorized'));
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.message || err.detail || 'Authentication required. Please sign in.');
+  }
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || err.message || err.title || `HTTP ${res.status}`);
+  }
+  if (res.status === 204) return null;
+  return res.json();
+}
 
 export const api = {
-  // Categories
-  async getCategories() {
-    const res = await fetch(`${API_BASE}/categories`);
-    if (!res.ok) throw new Error('Failed to fetch categories');
+  // Auth & Health
+  async login(username, password) {
+    const data = await apiFetch(`${API_BASE}/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, password }),
+    });
+    if (data?.accessToken) {
+      authStorage.setToken(data.accessToken);
+    }
+    return data;
+  },
+
+  async getMe() {
+    return apiFetch(`${API_BASE}/auth/me`);
+  },
+
+  async getHealth() {
+    const res = await fetch(`${API_ORIGIN}/health`);
+    if (!res.ok) return null;
     return res.json();
   },
 
+  // Categories
+  async getCategories() {
+    return apiFetch(`${API_BASE}/categories`);
+  },
+
   async createCategory(data) {
-    const res = await fetch(`${API_BASE}/categories`, {
+    return apiFetch(`${API_BASE}/categories`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data)
+      body: JSON.stringify(data),
     });
-    if (!res.ok) throw new Error('Failed to create category');
-    return res.json();
   },
 
   // Images & Dataset
   async getImages(params = {}) {
-    const query = new URLSearchParams(params).toString();
-    const res = await fetch(`${API_BASE}/images?${query}`);
-    if (!res.ok) throw new Error('Failed to fetch images');
-    return res.json();
+    const cleaned = Object.fromEntries(
+      Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== '' && v !== 'all')
+    );
+    const query = new URLSearchParams(cleaned).toString();
+    return apiFetch(`${API_BASE}/images${query ? `?${query}` : ''}`);
   },
 
   async getStats() {
-    const res = await fetch(`${API_BASE}/images/stats`);
-    if (!res.ok) throw new Error('Failed to fetch dataset stats');
-    return res.json();
+    return apiFetch(`${API_BASE}/images/stats`);
   },
 
   async uploadImages(formData) {
-    const res = await fetch(`${API_BASE}/images/upload`, {
+    return apiFetch(`${API_BASE}/images/upload`, {
       method: 'POST',
-      body: formData
+      body: formData,
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.message || 'Failed to upload images');
-    }
-    return res.json();
   },
 
   async deleteImage(id) {
-    const res = await fetch(`${API_BASE}/images/${id}`, {
-      method: 'DELETE'
-    });
-    if (!res.ok) throw new Error('Failed to delete image');
+    await apiFetch(`${API_BASE}/images/${id}`, { method: 'DELETE' });
     return true;
   },
 
   // Training
-  async getTrainingJobs() {
-    const res = await fetch(`${API_BASE}/training/jobs`);
-    if (!res.ok) throw new Error('Failed to fetch training jobs');
-    return res.json();
+  async getTrainingJobs(limit = 20) {
+    return apiFetch(`${API_BASE}/training/jobs?limit=${limit}`);
   },
 
   async getTrainingJob(id) {
-    const res = await fetch(`${API_BASE}/training/jobs/${id}`);
-    if (!res.ok) throw new Error('Failed to fetch training job details');
-    return res.json();
+    return apiFetch(`${API_BASE}/training/jobs/${id}`);
   },
 
   async startTraining(config) {
-    const res = await fetch(`${API_BASE}/training/jobs`, {
+    return apiFetch(`${API_BASE}/training/jobs`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(config)
+      body: JSON.stringify(config),
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.message || 'Failed to enqueue training run');
-    }
-    return res.json();
   },
 
   async getAvailableModels() {
-    const res = await fetch(`${API_BASE}/training/models`);
-    if (!res.ok) throw new Error('Failed to fetch models');
-    return res.json();
+    return apiFetch(`${API_BASE}/training/models`);
   },
 
   // Inference
   async predict(formData) {
-    const res = await fetch(`${API_BASE}/inference/predict`, {
+    return apiFetch(`${API_BASE}/inference/predict`, {
       method: 'POST',
-      body: formData
+      body: formData,
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.message || 'Failed to run SAM 3 inference');
-    }
-    return res.json();
   },
 
-  async getInferenceHistory() {
-    const res = await fetch(`${API_BASE}/inference/history`);
-    if (!res.ok) throw new Error('Failed to fetch prediction history');
-    return res.json();
-  }
+  async getInferenceHistory(limit = 15) {
+    return apiFetch(`${API_BASE}/inference/history?limit=${limit}`);
+  },
 };

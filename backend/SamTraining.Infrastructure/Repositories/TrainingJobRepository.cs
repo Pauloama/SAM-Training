@@ -21,6 +21,7 @@ namespace SamTraining.Infrastructure.Repositories
         {
             return await _dbSet
                 .Include(j => j.Metrics.OrderBy(m => m.Epoch).ThenBy(m => m.Step))
+                .Include(j => j.LogEntries.OrderBy(l => l.TimestampUtc))
                 .FirstOrDefaultAsync(j => j.Id == id, cancellationToken);
         }
 
@@ -40,6 +41,31 @@ namespace SamTraining.Infrastructure.Repositories
                 .Where(j => j.Status == TrainingJobStatus.Queued)
                 .OrderBy(j => j.CreatedAtUtc)
                 .FirstOrDefaultAsync(cancellationToken);
+        }
+
+        public async Task<TrainingJob?> ClaimNextQueuedJobAsync(CancellationToken cancellationToken = default)
+        {
+            // Atomically claim next queued job using a transaction to prevent double-execution
+            await using var tx = await _context.Database.BeginTransactionAsync(cancellationToken);
+            var job = await _dbSet
+                .Where(j => j.Status == TrainingJobStatus.Queued)
+                .OrderBy(j => j.CreatedAtUtc)
+                .FirstOrDefaultAsync(cancellationToken);
+
+            if (job == null)
+            {
+                await tx.CommitAsync(cancellationToken);
+                return null;
+            }
+
+            job.Status = TrainingJobStatus.Running;
+            job.StartedAtUtc = DateTime.UtcNow;
+            job.UpdatedAtUtc = DateTime.UtcNow;
+
+            await _context.SaveChangesAsync(cancellationToken);
+            await tx.CommitAsync(cancellationToken);
+
+            return job;
         }
 
         public async Task<TrainingJob?> GetLatestCompletedWithCheckpointAsync(CancellationToken cancellationToken = default)

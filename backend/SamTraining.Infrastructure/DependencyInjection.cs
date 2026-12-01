@@ -14,18 +14,18 @@ namespace SamTraining.Infrastructure
         public static IServiceCollection AddInfrastructure(this IServiceCollection services, IConfiguration configuration)
         {
             var provider = configuration["DatabaseProvider"] ?? "PostgreSql";
-            var connectionString = configuration.GetConnectionString("DefaultConnection") 
+            var connectionString = configuration.GetConnectionString("DefaultConnection")
                 ?? "Host=localhost;Port=5432;Database=sam_training_db;Username=postgres;Password=postgres";
 
-            // Support both PostgreSQL and SQLite (as zero-install local fallback)
+            // Support both PostgreSQL (production) and SQLite (zero-install local dev/testing)
             services.AddDbContext<SamTrainingDbContext>(options =>
             {
-                if (provider.Equals("Sqlite", StringComparison.OrdinalIgnoreCase) || 
+                if (provider.Equals("Sqlite", StringComparison.OrdinalIgnoreCase) ||
                     connectionString.Contains("Data Source=", StringComparison.OrdinalIgnoreCase))
                 {
-                    var sqliteConn = connectionString.Contains("Data Source=", StringComparison.OrdinalIgnoreCase) 
-                        ? connectionString 
-                        : "Data Source=sam_training.db";
+                    var sqliteConn = connectionString.Contains("Data Source=", StringComparison.OrdinalIgnoreCase)
+                        ? connectionString
+                        : (configuration.GetConnectionString("SqliteConnection") ?? "Data Source=sam_training.db");
                     options.UseSqlite(sqliteConn);
                 }
                 else
@@ -34,12 +34,19 @@ namespace SamTraining.Infrastructure
                 }
             });
 
+            // Named HttpClient for communicating with the FastAPI ML Engine
+            services.AddHttpClient("MlEngine", client =>
+            {
+                client.Timeout = TimeSpan.FromSeconds(120);
+            });
+
             // Repositories
             services.AddScoped(typeof(IRepository<>), typeof(Repository<>));
             services.AddScoped<ICategoryRepository, CategoryRepository>();
             services.AddScoped<IDatasetImageRepository, DatasetImageRepository>();
             services.AddScoped<ITrainingJobRepository, TrainingJobRepository>();
             services.AddScoped<ITrainingMetricRepository, TrainingMetricRepository>();
+            services.AddScoped<ITrainingLogRepository, TrainingLogRepository>();
             services.AddScoped<IInferencePredictionRepository, InferencePredictionRepository>();
             services.AddScoped<IUnitOfWork, UnitOfWork>();
 

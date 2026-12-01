@@ -1,8 +1,8 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using SamTraining.Core.DTOs;
 using SamTraining.Core.Entities;
@@ -12,6 +12,7 @@ namespace SamTraining.Api.Controllers
 {
     [ApiController]
     [Route("api/[controller]")]
+    [Authorize]
     public class CategoriesController : ControllerBase
     {
         private readonly IUnitOfWork _unitOfWork;
@@ -24,19 +25,7 @@ namespace SamTraining.Api.Controllers
         [HttpGet]
         public async Task<ActionResult<IReadOnlyList<CategoryResponse>>> GetAll(CancellationToken cancellationToken)
         {
-            var categories = await _unitOfWork.Categories.GetWithImageCountsAsync(cancellationToken);
-            var response = categories.Select(c => new CategoryResponse
-            {
-                Id = c.Id,
-                Name = c.Name,
-                Code = c.Code,
-                Description = c.Description,
-                ColorHex = c.ColorHex,
-                IconName = c.IconName,
-                ImageCount = c.Images.Count,
-                CreatedAtUtc = c.CreatedAtUtc
-            }).ToList();
-
+            var response = await _unitOfWork.Categories.GetWithImageCountsAsync(cancellationToken);
             return Ok(response);
         }
 
@@ -64,11 +53,6 @@ namespace SamTraining.Api.Controllers
         [HttpPost]
         public async Task<ActionResult<CategoryResponse>> Create([FromBody] CreateCategoryRequest request, CancellationToken cancellationToken)
         {
-            if (string.IsNullOrWhiteSpace(request.Name))
-            {
-                return BadRequest(new { message = "Category name is required." });
-            }
-
             var existing = await _unitOfWork.Categories.GetByNameAsync(request.Name, cancellationToken);
             if (existing != null)
             {

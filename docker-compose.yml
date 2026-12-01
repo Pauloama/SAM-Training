@@ -1,53 +1,72 @@
-version: '3.8'
-
 services:
   postgres:
     image: postgres:16-alpine
     container_name: sam-postgres
-    restart: always
+    restart: unless-stopped
     environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: sam_training_db
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-sam_training_db}
     ports:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
       interval: 5s
       timeout: 5s
       retries: 5
-
-  backend:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
-    container_name: sam-backend
-    restart: always
-    depends_on:
-      postgres:
-        condition: service_healthy
-    environment:
-      ASPNETCORE_ENVIRONMENT: Development
-      ConnectionStrings__DefaultConnection: "Host=postgres;Port=5432;Database=sam_training_db;Username=postgres;Password=postgres"
-      Storage__BasePath: "/app/storage"
-      MlEngine__PythonPath: "python"
-    ports:
-      - "5000:5000"
-    volumes:
-      - storage_data:/app/storage
 
   ml-engine:
     build:
       context: ./ml-engine
       dockerfile: Dockerfile
     container_name: sam-ml-engine
-    restart: always
-    depends_on:
-      - backend
+    restart: unless-stopped
     environment:
       API_URL: "http://backend:5000"
+      WORKER_API_KEY: ${WORKER_API_KEY:-sam3-internal-worker-key-dev}
+      STORAGE_BASE_PATH: "/app/storage"
+      CHECKPOINT_DIR: "/app/storage/checkpoints"
+    ports:
+      - "8000:8000"
+    volumes:
+      - storage_data:/app/storage
+    # Uncomment below to enable NVIDIA CUDA GPU acceleration:
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: sam-backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      ml-engine:
+        condition: service_started
+    environment:
+      ASPNETCORE_ENVIRONMENT: ${ASPNETCORE_ENVIRONMENT:-Production}
+      DatabaseProvider: "PostgreSql"
+      ConnectionStrings__DefaultConnection: "Host=postgres;Port=5432;Database=${POSTGRES_DB:-sam_training_db};Username=${POSTGRES_USER:-postgres};Password=${POSTGRES_PASSWORD:-postgres}"
+      Storage__BasePath: "/app/storage"
+      Security__JwtSecret: ${JWT_SECRET:-Sam3FintechSuperSecretJwtSigningKey_ChangeInProduction_2026!}
+      Security__AdminUsername: ${ADMIN_USERNAME:-admin}
+      Security__AdminPassword: ${ADMIN_PASSWORD:-FintechSam3!}
+      Security__WorkerApiKey: ${WORKER_API_KEY:-sam3-internal-worker-key-dev}
+      MlEngine__ServiceUrl: "http://ml-engine:8000"
+      MlEngine__CallbackApiUrl: "http://backend:5000"
+      Cors__AllowedOrigins__0: "http://localhost:3000"
+      Cors__AllowedOrigins__1: "http://localhost:5173"
+    ports:
+      - "5000:5000"
     volumes:
       - storage_data:/app/storage
 
@@ -56,7 +75,7 @@ services:
       context: ./frontend-web
       dockerfile: Dockerfile
     container_name: sam-frontend-web
-    restart: always
+    restart: unless-stopped
     ports:
       - "3000:80"
     depends_on:

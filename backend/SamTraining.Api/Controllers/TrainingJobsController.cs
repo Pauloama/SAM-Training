@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using SamTraining.Api.Security;
 using SamTraining.Core.DTOs;
 using SamTraining.Core.Entities;
 using SamTraining.Core.Enums;
@@ -30,16 +32,18 @@ namespace SamTraining.Api.Controllers
         }
 
         [HttpGet("jobs")]
+        [Authorize]
         public async Task<ActionResult<IReadOnlyList<TrainingJobResponse>>> GetRecentJobs(
-            [FromQuery] int limit = 20, 
+            [FromQuery] int limit = 20,
             CancellationToken cancellationToken = default)
         {
-            var jobs = await _unitOfWork.TrainingJobs.GetRecentJobsAsync(limit, cancellationToken);
+            var jobs = await _unitOfWork.TrainingJobs.GetRecentJobsAsync(Math.Clamp(limit, 1, 100), cancellationToken);
             var response = jobs.Select(MapJobToDto).ToList();
             return Ok(response);
         }
 
         [HttpGet("jobs/{id:guid}")]
+        [Authorize]
         public async Task<ActionResult<TrainingJobResponse>> GetById(Guid id, CancellationToken cancellationToken)
         {
             var job = await _unitOfWork.TrainingJobs.GetWithMetricsAsync(id, cancellationToken);
@@ -49,8 +53,9 @@ namespace SamTraining.Api.Controllers
         }
 
         [HttpPost("jobs")]
+        [Authorize]
         public async Task<ActionResult> EnqueueJob(
-            [FromBody] CreateTrainingJobRequest request, 
+            [FromBody] CreateTrainingJobRequest request,
             CancellationToken cancellationToken)
         {
             var totalImages = await _unitOfWork.DatasetImages.CountAsync(cancellationToken: cancellationToken);
@@ -62,6 +67,7 @@ namespace SamTraining.Api.Controllers
             var jobId = await _coordinatorService.EnqueueTrainingJobAsync(
                 request.JobName,
                 request.Description,
+                request.BaseModel,
                 request.Epochs,
                 request.BatchSize,
                 request.LearningRate,
@@ -71,7 +77,21 @@ namespace SamTraining.Api.Controllers
             return CreatedAtAction(nameof(GetById), new { id = jobId }, new { jobId, message = "Training job successfully enqueued." });
         }
 
+        /// <summary>
+        /// Atomically claims the next queued training job (transitions Queued -> Running) so two workers never run the same job.
+        /// </summary>
+        [HttpPost("jobs/claim")]
+        [WorkerApiKey]
+        public async Task<ActionResult<TrainingJobResponse>> ClaimNextQueuedJob(CancellationToken cancellationToken)
+        {
+            var job = await _unitOfWork.TrainingJobs.ClaimNextQueuedJobAsync(cancellationToken);
+            if (job == null) return NoContent();
+
+            return Ok(MapJobToDto(job));
+        }
+
         [HttpGet("jobs/pending")]
+        [WorkerApiKey]
         public async Task<ActionResult<TrainingJobResponse>> GetNextPendingJob(CancellationToken cancellationToken)
         {
             var job = await _unitOfWork.TrainingJobs.GetNextQueuedJobAsync(cancellationToken);
@@ -81,9 +101,10 @@ namespace SamTraining.Api.Controllers
         }
 
         [HttpPost("jobs/{id:guid}/progress")]
+        [WorkerApiKey]
         public async Task<IActionResult> UpdateProgress(
-            Guid id, 
-            [FromBody] UpdateTrainingProgressDto dto, 
+            Guid id,
+            [FromBody] UpdateTrainingProgressDto dto,
             CancellationToken cancellationToken)
         {
             await _coordinatorService.UpdateJobProgressAsync(
@@ -101,9 +122,10 @@ namespace SamTraining.Api.Controllers
         }
 
         [HttpPost("jobs/{id:guid}/complete")]
+        [WorkerApiKey]
         public async Task<IActionResult> MarkCompleted(
-            Guid id, 
-            [FromBody] CompleteTrainingJobDto dto, 
+            Guid id,
+            [FromBody] CompleteTrainingJobDto dto,
             CancellationToken cancellationToken)
         {
             await _coordinatorService.MarkJobCompletedAsync(
@@ -117,9 +139,10 @@ namespace SamTraining.Api.Controllers
         }
 
         [HttpPost("jobs/{id:guid}/fail")]
+        [WorkerApiKey]
         public async Task<IActionResult> MarkFailed(
-            Guid id, 
-            [FromBody] FailTrainingJobDto dto, 
+            Guid id,
+            [FromBody] FailTrainingJobDto dto,
             CancellationToken cancellationToken)
         {
             await _coordinatorService.MarkJobFailedAsync(id, dto.ErrorMessage, cancellationToken);
@@ -127,6 +150,7 @@ namespace SamTraining.Api.Controllers
         }
 
         [HttpGet("models")]
+        [Authorize]
         public async Task<ActionResult> GetAvailableModels(CancellationToken cancellationToken)
         {
             var jobs = await _unitOfWork.TrainingJobs.FindAsync(
@@ -149,6 +173,23 @@ namespace SamTraining.Api.Controllers
 
         private TrainingJobResponse MapJobToDto(TrainingJob job)
         {
+            string? manifestPhysicalPath = null;
+            if (!string.IsNullOrEmpty(job.ManifestRelativePath))
+            {
+                try
+                {
+                    manifestPhysicalPath = _storageService.GetPhysicalPath(job.ManifestRelativePath);
+                }
+                catch
+                {
+                    manifestPhysicalPath = null;
+                }
+            }
+
+            var logs = job.LogEntries != null && job.LogEntries.Count > 0
+                ? string.Join("\n", job.LogEntries.OrderBy(l => l.TimestampUtc).Select(l => l.Message))
+                : job.Logs;
+
             return new TrainingJobResponse
             {
                 Id = job.Id,
@@ -165,13 +206,15 @@ namespace SamTraining.Api.Controllers
                 BestAccuracy = job.BestAccuracy,
                 BestMeanIoU = job.BestMeanIoU,
                 CurrentLoss = job.CurrentLoss,
+                CheckpointRelativePath = job.CheckpointRelativePath,
                 CheckpointUrl = string.IsNullOrEmpty(job.CheckpointRelativePath) ? null : _storageService.GetPublicUrl(job.CheckpointRelativePath),
-                Logs = job.Logs,
+                ManifestPath = manifestPhysicalPath,
+                Logs = logs,
                 ErrorMessage = job.ErrorMessage,
                 StartedAtUtc = job.StartedAtUtc,
                 CompletedAtUtc = job.CompletedAtUtc,
                 CreatedAtUtc = job.CreatedAtUtc,
-                Metrics = job.Metrics.Select(m => new TrainingMetricResponse
+                Metrics = job.Metrics.OrderBy(m => m.Epoch).ThenBy(m => m.Step).Select(m => new TrainingMetricResponse
                 {
                     Epoch = m.Epoch,
                     Step = m.Step,

@@ -14,6 +14,7 @@ namespace SamTraining.Infrastructure.Data
         public DbSet<DatasetImage> DatasetImages => Set<DatasetImage>();
         public DbSet<TrainingJob> TrainingJobs => Set<TrainingJob>();
         public DbSet<TrainingMetric> TrainingMetrics => Set<TrainingMetric>();
+        public DbSet<TrainingLog> TrainingLogs => Set<TrainingLog>();
         public DbSet<InferencePrediction> InferencePredictions => Set<InferencePrediction>();
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
@@ -39,7 +40,7 @@ namespace SamTraining.Infrastructure.Data
                         Name = "Credit Card",
                         Code = "FIN-CC-01",
                         Description = "Physical and virtual payment credit/debit cards",
-                        ColorHex = "#10B981", // Emerald
+                        ColorHex = "#10B981",
                         IconName = "credit-card",
                         CreatedAtUtc = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc)
                     },
@@ -49,7 +50,7 @@ namespace SamTraining.Infrastructure.Data
                         Name = "Identity Document (RG/CNH)",
                         Code = "KYC-ID-02",
                         Description = "Official government identification documents, passports and driver licenses",
-                        ColorHex = "#06B6D4", // Cyan
+                        ColorHex = "#06B6D4",
                         IconName = "badge-check",
                         CreatedAtUtc = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc)
                     },
@@ -59,7 +60,7 @@ namespace SamTraining.Infrastructure.Data
                         Name = "Fiscal Invoice / Receipt",
                         Code = "FIN-REC-03",
                         Description = "Invoices, retail receipts and fiscal slips for expense auditing",
-                        ColorHex = "#6366F1", // Indigo
+                        ColorHex = "#6366F1",
                         IconName = "receipt",
                         CreatedAtUtc = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc)
                     },
@@ -69,7 +70,7 @@ namespace SamTraining.Infrastructure.Data
                         Name = "Banknote / Currency",
                         Code = "FIN-CASH-04",
                         Description = "Physical paper bills and banknotes for counterfeit analysis",
-                        ColorHex = "#F59E0B", // Amber
+                        ColorHex = "#F59E0B",
                         IconName = "banknote",
                         CreatedAtUtc = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc)
                     },
@@ -79,7 +80,7 @@ namespace SamTraining.Infrastructure.Data
                         Name = "Contract Signature Check",
                         Code = "LEG-SIG-05",
                         Description = "Signed checks and loan/credit contract authorization pages",
-                        ColorHex = "#EC4899", // Rose/Pink
+                        ColorHex = "#EC4899",
                         IconName = "file-signature",
                         CreatedAtUtc = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc)
                     }
@@ -113,11 +114,17 @@ namespace SamTraining.Infrastructure.Data
                 entity.HasKey(j => j.Id);
                 entity.Property(j => j.JobName).IsRequired().HasMaxLength(200);
                 entity.Property(j => j.BaseModel).HasMaxLength(100).HasDefaultValue("SAM-3-ViT-B");
+                entity.Property(j => j.ManifestRelativePath).HasMaxLength(1000);
                 entity.Property(j => j.Status).HasConversion<int>();
-                
+
                 entity.HasMany(j => j.Metrics)
                       .WithOne(m => m.TrainingJob)
                       .HasForeignKey(m => m.TrainingJobId)
+                      .OnDelete(DeleteBehavior.Cascade);
+
+                entity.HasMany(j => j.LogEntries)
+                      .WithOne(l => l.TrainingJob)
+                      .HasForeignKey(l => l.TrainingJobId)
                       .OnDelete(DeleteBehavior.Cascade);
 
                 entity.HasIndex(j => j.Status);
@@ -130,6 +137,16 @@ namespace SamTraining.Infrastructure.Data
                 entity.ToTable("training_metrics");
                 entity.HasKey(m => m.Id);
                 entity.HasIndex(m => new { m.TrainingJobId, m.Epoch, m.Step });
+            });
+
+            // TrainingLog configuration
+            modelBuilder.Entity<TrainingLog>(entity =>
+            {
+                entity.ToTable("training_logs");
+                entity.HasKey(l => l.Id);
+                entity.Property(l => l.Level).HasMaxLength(20).HasDefaultValue("INFO");
+                entity.Property(l => l.Message).IsRequired().HasMaxLength(2000);
+                entity.HasIndex(l => new { l.TrainingJobId, l.TimestampUtc });
             });
 
             // InferencePrediction configuration

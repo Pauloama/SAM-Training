@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -13,6 +14,7 @@ namespace SamTraining.Core.Interfaces
         Task DeleteFileAsync(string relativePath, CancellationToken cancellationToken = default);
         string GetPhysicalPath(string relativePath);
         string GetPublicUrl(string relativePath);
+        string StorageBasePath { get; }
     }
 
     public interface IDatasetExportService
@@ -20,11 +22,17 @@ namespace SamTraining.Core.Interfaces
         Task<string> ExportDatasetManifestAsync(string exportDirectory, CancellationToken cancellationToken = default);
     }
 
+    public interface ITrainingNotificationService
+    {
+        Task NotifyJobUpdatedAsync(Guid jobId, object payload, CancellationToken cancellationToken = default);
+    }
+
     public interface ITrainingCoordinatorService
     {
         Task<Guid> EnqueueTrainingJobAsync(
             string jobName,
             string? description,
+            string baseModel,
             int epochs,
             int batchSize,
             double learningRate,
@@ -55,8 +63,8 @@ namespace SamTraining.Core.Interfaces
     public interface IInferenceService
     {
         Task<InferenceResultDto> ClassifyAndSegmentAsync(
-            Stream imageStream, 
-            string fileName, 
+            Stream imageStream,
+            string fileName,
             string? promptJson = null,
             Guid? checkpointJobId = null,
             CancellationToken cancellationToken = default);
@@ -67,10 +75,14 @@ namespace SamTraining.Core.Interfaces
         public Guid? CategoryId { get; set; }
         public string CategoryName { get; set; } = string.Empty;
         public double Confidence { get; set; }
+        public double? MaskIoU { get; set; }
+        public Dictionary<string, double> ClassProbabilities { get; set; } = new();
         public string? MaskRelativePath { get; set; }
+        public string? MaskUrl { get; set; }
         public string? MaskBase64Png { get; set; }
         public int InferenceTimeMs { get; set; }
         public string ModelVersion { get; set; } = "SAM-3-FineTuned";
         public string? BoundingBoxJson { get; set; }
+        public bool UsedFallback { get; set; }
     }
 }

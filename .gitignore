@@ -59,6 +59,9 @@ storage/exports/*
 *.db-wal
 sam_training.db
 
+# Local Secrets
+.env
+
 # OS Generated
 .DS_Store
 Thumbs.db

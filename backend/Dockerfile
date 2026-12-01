@@ -9,12 +9,11 @@ RUN dotnet restore "SamTraining.Api/SamTraining.Api.csproj"
 
 COPY . .
 WORKDIR "/src/SamTraining.Api"
-RUN dotnet build "SamTraining.Api.csproj" -c Release -o /app/build
 RUN dotnet publish "SamTraining.Api.csproj" -c Release -o /app/publish /p:UseAppHost=false
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS final
 WORKDIR /app
-COPY --from=publish /app/publish .
+COPY --from=build /app/publish .
 
 ENV ASPNETCORE_URLS=http://+:5000
 EXPOSE 5000

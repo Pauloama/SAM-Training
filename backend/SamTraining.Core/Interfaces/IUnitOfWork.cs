@@ -10,6 +10,7 @@ namespace SamTraining.Core.Interfaces
         IDatasetImageRepository DatasetImages { get; }
         ITrainingJobRepository TrainingJobs { get; }
         ITrainingMetricRepository TrainingMetrics { get; }
+        ITrainingLogRepository TrainingLogs { get; }
         IInferencePredictionRepository InferencePredictions { get; }
 
         Task<int> CommitAsync(CancellationToken cancellationToken = default);

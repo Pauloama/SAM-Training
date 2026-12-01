@@ -1,6 +1,7 @@
 using System;
-using System.Diagnostics;
 using System.IO;
+using System.Net.Http;
+using System.Net.Http.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Configuration;
@@ -13,9 +14,13 @@ namespace SamTraining.Infrastructure.Services
 {
     public class TrainingCoordinatorService : ITrainingCoordinatorService
     {
+        private const int MaxInlineLogsLength = 16_000;
+
         private readonly IUnitOfWork _unitOfWork;
         private readonly IDatasetExportService _exportService;
         private readonly IFileStorageService _storageService;
+        private readonly IHttpClientFactory _httpClientFactory;
+        private readonly ITrainingNotificationService _notifier;
         private readonly IConfiguration _configuration;
         private readonly ILogger<TrainingCoordinatorService> _logger;
 
@@ -23,12 +28,16 @@ namespace SamTraining.Infrastructure.Services
             IUnitOfWork unitOfWork,
             IDatasetExportService exportService,
             IFileStorageService storageService,
+            IHttpClientFactory httpClientFactory,
+            ITrainingNotificationService notifier,
             IConfiguration configuration,
             ILogger<TrainingCoordinatorService> logger)
         {
             _unitOfWork = unitOfWork;
             _exportService = exportService;
             _storageService = storageService;
+            _httpClientFactory = httpClientFactory;
+            _notifier = notifier;
             _configuration = configuration;
             _logger = logger;
         }
@@ -36,6 +45,7 @@ namespace SamTraining.Infrastructure.Services
         public async Task<Guid> EnqueueTrainingJobAsync(
             string jobName,
             string? description,
+            string baseModel,
             int epochs,
             int batchSize,
             double learningRate,
@@ -44,32 +54,59 @@ namespace SamTraining.Infrastructure.Services
         {
             var totalImages = await _unitOfWork.DatasetImages.CountAsync(cancellationToken: cancellationToken);
 
+            var jobId = Guid.NewGuid();
+            var manifestRelativePath = $"exports/{jobId}/sam_dataset_manifest.json";
+
             var job = new TrainingJob
             {
-                JobName = string.IsNullOrWhiteSpace(jobName) ? $"SAM3-Run-{DateTime.UtcNow:yyyyMMddHHmmss}" : jobName,
-                Description = description,
+                Id = jobId,
+                JobName = string.IsNullOrWhiteSpace(jobName) ? $"SAM3-Run-{DateTime.UtcNow:yyyyMMddHHmmss}" : jobName.Trim(),
+                Description = description?.Trim(),
                 Status = TrainingJobStatus.Queued,
-                BaseModel = "SAM-3-ViT-B",
-                Epochs = epochs > 0 ? epochs : 10,
-                BatchSize = batchSize > 0 ? batchSize : 4,
-                LearningRate = learningRate > 0 ? learningRate : 0.0001,
+                BaseModel = string.IsNullOrWhiteSpace(baseModel) ? "SAM-3-ViT-B" : baseModel.Trim(),
+                Epochs = Math.Clamp(epochs, 1, 200),
+                BatchSize = Math.Clamp(batchSize, 1, 64),
+                LearningRate = learningRate is > 0 and <= 1.0 ? learningRate : 0.0001,
                 FreezeBackbone = freezeBackbone,
                 TotalSamples = totalImages,
                 CurrentEpoch = 0,
+                ManifestRelativePath = manifestRelativePath,
                 CreatedAtUtc = DateTime.UtcNow
             };
 
+            // Export dataset manifest before committing so ML workers never read a missing file
+            var exportDir = Path.Combine(_storageService.GetPhysicalPath("exports"), job.Id.ToString());
+            var manifestPhysicalPath = await _exportService.ExportDatasetManifestAsync(exportDir, cancellationToken);
+
             await _unitOfWork.TrainingJobs.AddAsync(job, cancellationToken);
+            await _unitOfWork.TrainingLogs.AddAsync(new TrainingLog
+            {
+                TrainingJobId = job.Id,
+                Epoch = 0,
+                Level = "INFO",
+                Message = $"Job enqueued with {totalImages} samples (Epochs={job.Epochs}, BatchSize={job.BatchSize}, LR={job.LearningRate}, FreezeBackbone={job.FreezeBackbone}).",
+                TimestampUtc = DateTime.UtcNow
+            }, cancellationToken);
             await _unitOfWork.CommitAsync(cancellationToken);
 
             _logger.LogInformation("Enqueued Training Job {JobId} with {TotalImages} images", job.Id, totalImages);
 
-            // Export dataset manifest for ML worker
-            var exportDir = Path.Combine(_storageService.GetPhysicalPath("exports"), job.Id.ToString());
-            await _exportService.ExportDatasetManifestAsync(exportDir, cancellationToken);
+            await _notifier.NotifyJobUpdatedAsync(job.Id, new
+            {
+                jobId = job.Id,
+                status = job.Status.ToString(),
+                currentEpoch = job.CurrentEpoch,
+                epochs = job.Epochs,
+                eventType = "enqueued"
+            }, cancellationToken);
 
-            // Attempt to trigger ML Worker in background if auto-start is configured
-            _ = Task.Run(() => TryTriggerLocalWorkerAsync(job.Id, exportDir));
+            // Optionally notify FastAPI ML service asynchronously (non-blocking).
+            // If FastAPI is online it claims the job atomically; if offline, worker.py --daemon claims it.
+            var mlServiceUrl = _configuration["MlEngine:ServiceUrl"];
+            if (!string.IsNullOrWhiteSpace(mlServiceUrl))
+            {
+                _ = TryNotifyMlServiceAsync(mlServiceUrl, job, manifestPhysicalPath);
+            }
 
             return job.Id;
         }
@@ -105,10 +142,20 @@ namespace SamTraining.Infrastructure.Services
                 job.BestMeanIoU = meanIoU;
             }
 
-            if (!string.IsNullOrEmpty(logMessage))
+            var formattedLine = string.IsNullOrWhiteSpace(logMessage)
+                ? $"[{DateTime.UtcNow:HH:mm:ss}] Epoch {epoch}/{job.Epochs} - Loss: {trainLoss:F4}"
+                : $"[{DateTime.UtcNow:HH:mm:ss}] Epoch {epoch}/{job.Epochs} - Loss: {trainLoss:F4} - {logMessage}";
+
+            await _unitOfWork.TrainingLogs.AddAsync(new TrainingLog
             {
-                job.Logs = (job.Logs ?? "") + $"[{DateTime.UtcNow:HH:mm:ss}] Epoch {epoch}/{job.Epochs} - Loss: {trainLoss:F4} - {logMessage}\n";
-            }
+                TrainingJobId = jobId,
+                Epoch = epoch,
+                Level = "INFO",
+                Message = formattedLine,
+                TimestampUtc = DateTime.UtcNow
+            }, cancellationToken);
+
+            job.Logs = AppendCappedLog(job.Logs, formattedLine);
 
             var metric = new TrainingMetric
             {
@@ -126,6 +173,22 @@ namespace SamTraining.Infrastructure.Services
             await _unitOfWork.TrainingMetrics.AddAsync(metric, cancellationToken);
             _unitOfWork.TrainingJobs.Update(job);
             await _unitOfWork.CommitAsync(cancellationToken);
+
+            await _notifier.NotifyJobUpdatedAsync(jobId, new
+            {
+                jobId,
+                status = job.Status.ToString(),
+                currentEpoch = job.CurrentEpoch,
+                epochs = job.Epochs,
+                trainLoss,
+                valLoss,
+                accuracy,
+                meanIoU,
+                bestAccuracy = job.BestAccuracy,
+                bestMeanIoU = job.BestMeanIoU,
+                logLine = formattedLine,
+                eventType = "progress"
+            }, cancellationToken);
         }
 
         public async Task MarkJobCompletedAsync(
@@ -144,11 +207,32 @@ namespace SamTraining.Infrastructure.Services
             if (bestAccuracy.HasValue) job.BestAccuracy = bestAccuracy.Value;
             if (bestMeanIoU.HasValue) job.BestMeanIoU = bestMeanIoU.Value;
 
-            job.Logs = (job.Logs ?? "") + $"[{DateTime.UtcNow:HH:mm:ss}] Fine-tuning completed successfully! Checkpoint saved to: {checkpointPath}\n";
+            var line = $"[{DateTime.UtcNow:HH:mm:ss}] Fine-tuning completed successfully! Checkpoint saved to: {checkpointPath}";
+            await _unitOfWork.TrainingLogs.AddAsync(new TrainingLog
+            {
+                TrainingJobId = jobId,
+                Epoch = job.CurrentEpoch,
+                Level = "SUCCESS",
+                Message = line,
+                TimestampUtc = DateTime.UtcNow
+            }, cancellationToken);
+
+            job.Logs = AppendCappedLog(job.Logs, line);
 
             _unitOfWork.TrainingJobs.Update(job);
             await _unitOfWork.CommitAsync(cancellationToken);
             _logger.LogInformation("Training Job {JobId} completed", jobId);
+
+            await _notifier.NotifyJobUpdatedAsync(jobId, new
+            {
+                jobId,
+                status = job.Status.ToString(),
+                checkpointPath,
+                bestAccuracy = job.BestAccuracy,
+                bestMeanIoU = job.BestMeanIoU,
+                logLine = line,
+                eventType = "completed"
+            }, cancellationToken);
         }
 
         public async Task MarkJobFailedAsync(Guid jobId, string errorMessage, CancellationToken cancellationToken = default)
@@ -159,59 +243,80 @@ namespace SamTraining.Infrastructure.Services
             job.Status = TrainingJobStatus.Failed;
             job.ErrorMessage = errorMessage;
             job.CompletedAtUtc = DateTime.UtcNow;
-            job.Logs = (job.Logs ?? "") + $"[{DateTime.UtcNow:HH:mm:ss}] ERROR: {errorMessage}\n";
+
+            var line = $"[{DateTime.UtcNow:HH:mm:ss}] ERROR: {errorMessage}";
+            await _unitOfWork.TrainingLogs.AddAsync(new TrainingLog
+            {
+                TrainingJobId = jobId,
+                Epoch = job.CurrentEpoch,
+                Level = "ERROR",
+                Message = line,
+                TimestampUtc = DateTime.UtcNow
+            }, cancellationToken);
+
+            job.Logs = AppendCappedLog(job.Logs, line);
 
             _unitOfWork.TrainingJobs.Update(job);
             await _unitOfWork.CommitAsync(cancellationToken);
             _logger.LogError("Training Job {JobId} failed: {Error}", jobId, errorMessage);
+
+            await _notifier.NotifyJobUpdatedAsync(jobId, new
+            {
+                jobId,
+                status = job.Status.ToString(),
+                errorMessage,
+                logLine = line,
+                eventType = "failed"
+            }, cancellationToken);
         }
 
-        private async Task TryTriggerLocalWorkerAsync(Guid jobId, string exportDir)
+        private async Task TryNotifyMlServiceAsync(string mlServiceUrl, TrainingJob job, string manifestPhysicalPath)
         {
             try
             {
-                var pythonPath = _configuration["MlEngine:PythonPath"] ?? "python";
-                var workerScript = _configuration["MlEngine:WorkerScript"];
-                
-                if (string.IsNullOrEmpty(workerScript))
+                var client = _httpClientFactory.CreateClient("MlEngine");
+                var workerKey = _configuration["Security:WorkerApiKey"] ?? "sam3-internal-worker-key-dev";
+                var apiPublicUrl = _configuration["MlEngine:CallbackApiUrl"] ?? "http://localhost:5000";
+
+                using var request = new HttpRequestMessage(HttpMethod.Post, $"{mlServiceUrl.TrimEnd('/')}/train");
+                request.Headers.Add("X-Worker-Api-Key", workerKey);
+                request.Content = JsonContent.Create(new
                 {
-                    var baseDir = AppContext.BaseDirectory;
-                    var candidate = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "ml-engine", "worker.py"));
-                    if (File.Exists(candidate))
-                    {
-                        workerScript = candidate;
-                    }
+                    job_id = job.Id.ToString(),
+                    manifest_path = manifestPhysicalPath,
+                    api_url = apiPublicUrl,
+                    worker_api_key = workerKey,
+                    epochs = job.Epochs,
+                    batch_size = job.BatchSize,
+                    learning_rate = job.LearningRate,
+                    freeze_backbone = job.FreezeBackbone,
+                    checkpoint_dir = _storageService.GetPhysicalPath("checkpoints")
+                });
+
+                var response = await client.SendAsync(request);
+                if (response.IsSuccessStatusCode)
+                {
+                    _logger.LogInformation("Dispatched Training Job {JobId} to FastAPI ML service.", job.Id);
                 }
-
-                if (!string.IsNullOrEmpty(workerScript) && File.Exists(workerScript))
+                else
                 {
-                    _logger.LogInformation("Spawning ML worker for job {JobId}: {Script}", jobId, workerScript);
-                    var manifestPath = Path.Combine(exportDir, "sam_dataset_manifest.json");
-                    var psi = new ProcessStartInfo
-                    {
-                        FileName = pythonPath,
-                        Arguments = $"\"{workerScript}\" --job-id {jobId} --manifest \"{manifestPath}\" --api-url \"http://localhost:5000\"",
-                        UseShellExecute = false,
-                        CreateNoWindow = true,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true
-                    };
-
-                    using var process = Process.Start(psi);
-                    if (process != null)
-                    {
-                        process.OutputDataReceived += (s, e) => { if (e.Data != null) _logger.LogDebug("[ML-Worker] {Data}", e.Data); };
-                        process.ErrorDataReceived += (s, e) => { if (e.Data != null) _logger.LogWarning("[ML-Worker-Err] {Data}", e.Data); };
-                        process.BeginOutputReadLine();
-                        process.BeginErrorReadLine();
-                        await process.WaitForExitAsync();
-                    }
+                    _logger.LogWarning("ML service returned {Status} for job {JobId}; job remains queued for worker daemon.", response.StatusCode, job.Id);
                 }
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "Could not auto-start local ML worker process directly. Job will wait for standalone worker daemon.");
+                _logger.LogInformation("FastAPI ML service not reachable at {Url} ({Reason}). Job {JobId} remains Queued for worker daemon.", mlServiceUrl, ex.Message, job.Id);
             }
+        }
+
+        private static string AppendCappedLog(string? existing, string line)
+        {
+            var combined = string.IsNullOrEmpty(existing) ? line + "\n" : existing + line + "\n";
+            if (combined.Length > MaxInlineLogsLength)
+            {
+                return combined[^MaxInlineLogsLength..];
+            }
+            return combined;
         }
     }
 }

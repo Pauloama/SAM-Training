@@ -27,6 +27,24 @@ namespace SamTraining.Infrastructure.Repositories
         }
     }
 
+    public class TrainingLogRepository : Repository<TrainingLog>, ITrainingLogRepository
+    {
+        public TrainingLogRepository(SamTrainingDbContext context) : base(context)
+        {
+        }
+
+        public async Task<IReadOnlyList<TrainingLog>> GetByJobIdAsync(Guid jobId, int limit = 200, CancellationToken cancellationToken = default)
+        {
+            return await _dbSet
+                .Where(l => l.TrainingJobId == jobId)
+                .OrderByDescending(l => l.TimestampUtc)
+                .Take(limit)
+                .OrderBy(l => l.TimestampUtc)
+                .AsNoTracking()
+                .ToListAsync(cancellationToken);
+        }
+    }
+
     public class InferencePredictionRepository : Repository<InferencePrediction>, IInferencePredictionRepository
     {
         public InferencePredictionRepository(SamTrainingDbContext context) : base(context)

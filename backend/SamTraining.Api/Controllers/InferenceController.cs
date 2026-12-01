@@ -2,15 +2,16 @@ using System;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
-using SamTraining.Core.Entities;
 using SamTraining.Core.Interfaces;
 
 namespace SamTraining.Api.Controllers
 {
     [ApiController]
     [Route("api/[controller]")]
+    [Authorize]
     public class InferenceController : ControllerBase
     {
         private readonly IInferenceService _inferenceService;
@@ -28,6 +29,7 @@ namespace SamTraining.Api.Controllers
         }
 
         [HttpPost("predict")]
+        [RequestSizeLimit(25 * 1024 * 1024)]
         public async Task<ActionResult<InferenceResultDto>> Predict(
             IFormFile file,
             [FromForm] string? promptJson = null,
@@ -39,7 +41,7 @@ namespace SamTraining.Api.Controllers
                 return BadRequest(new { message = "An image file is required for SAM 3 inference." });
             }
 
-            using var stream = file.OpenReadStream();
+            await using var stream = file.OpenReadStream();
             var result = await _inferenceService.ClassifyAndSegmentAsync(
                 stream, file.FileName, promptJson, checkpointJobId, cancellationToken);
 
@@ -49,7 +51,7 @@ namespace SamTraining.Api.Controllers
         [HttpGet("history")]
         public async Task<ActionResult> GetHistory([FromQuery] int limit = 20, CancellationToken cancellationToken = default)
         {
-            var predictions = await _unitOfWork.InferencePredictions.GetRecentPredictionsAsync(limit, cancellationToken);
+            var predictions = await _unitOfWork.InferencePredictions.GetRecentPredictionsAsync(Math.Clamp(limit, 1, 100), cancellationToken);
 
             var response = predictions.Select(p => new
             {

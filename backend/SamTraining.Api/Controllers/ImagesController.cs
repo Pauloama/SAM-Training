@@ -2,19 +2,23 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using SamTraining.Core.DTOs;
 using SamTraining.Core.Entities;
 using SamTraining.Core.Enums;
 using SamTraining.Core.Interfaces;
+using SamTraining.Infrastructure.Services;
 
 namespace SamTraining.Api.Controllers
 {
     [ApiController]
     [Route("api/[controller]")]
+    [Authorize]
     public class ImagesController : ControllerBase
     {
         private readonly IUnitOfWork _unitOfWork;
@@ -41,26 +45,7 @@ namespace SamTraining.Api.Controllers
             var (items, totalCount) = await _unitOfWork.DatasetImages.GetPagedAsync(
                 page, pageSize, categoryId, split, source, cancellationToken);
 
-            var mapped = items.Select(i => new DatasetImageResponse
-            {
-                Id = i.Id,
-                FileName = i.FileName,
-                OriginalFileName = i.OriginalFileName,
-                Url = _storageService.GetPublicUrl(i.RelativePath),
-                MaskUrl = string.IsNullOrEmpty(i.MaskRelativePath) ? null : _storageService.GetPublicUrl(i.MaskRelativePath),
-                FileSizeBytes = i.FileSizeBytes,
-                Width = i.Width,
-                Height = i.Height,
-                CategoryId = i.CategoryId,
-                CategoryName = i.Category?.Name ?? "Unassigned",
-                CategoryColor = i.Category?.ColorHex ?? "#9CA3AF",
-                Split = i.Split,
-                Source = i.Source,
-                BoundingBoxJson = i.BoundingBoxJson,
-                PromptPointsJson = i.PromptPointsJson,
-                MetadataJson = i.MetadataJson,
-                CreatedAtUtc = i.CreatedAtUtc
-            }).ToList();
+            var mapped = items.Select(MapImageToDto).ToList();
 
             return Ok(new PagedResult<DatasetImageResponse>
             {
@@ -77,26 +62,7 @@ namespace SamTraining.Api.Controllers
             var image = await _unitOfWork.DatasetImages.GetWithCategoryAsync(id, cancellationToken);
             if (image == null) return NotFound();
 
-            return Ok(new DatasetImageResponse
-            {
-                Id = image.Id,
-                FileName = image.FileName,
-                OriginalFileName = image.OriginalFileName,
-                Url = _storageService.GetPublicUrl(image.RelativePath),
-                MaskUrl = string.IsNullOrEmpty(image.MaskRelativePath) ? null : _storageService.GetPublicUrl(image.MaskRelativePath),
-                FileSizeBytes = image.FileSizeBytes,
-                Width = image.Width,
-                Height = image.Height,
-                CategoryId = image.CategoryId,
-                CategoryName = image.Category?.Name ?? "Unassigned",
-                CategoryColor = image.Category?.ColorHex ?? "#9CA3AF",
-                Split = image.Split,
-                Source = image.Source,
-                BoundingBoxJson = image.BoundingBoxJson,
-                PromptPointsJson = image.PromptPointsJson,
-                MetadataJson = image.MetadataJson,
-                CreatedAtUtc = image.CreatedAtUtc
-            });
+            return Ok(MapImageToDto(image));
         }
 
         [HttpGet("stats")]
@@ -106,20 +72,19 @@ namespace SamTraining.Api.Controllers
             var splitCounts = await _unitOfWork.DatasetImages.GetCountGroupedBySplitAsync(cancellationToken);
             var totalImages = await _unitOfWork.DatasetImages.CountAsync(cancellationToken: cancellationToken);
 
-            var categoryDistribution = categories.ToDictionary(c => c.Name, c => c.Images.Count);
+            var categoryDistribution = categories.ToDictionary(c => c.Name, c => c.ImageCount);
 
             int train = splitCounts.GetValueOrDefault(DatasetSplit.Train, 0);
             int val = splitCounts.GetValueOrDefault(DatasetSplit.Validation, 0);
             int test = splitCounts.GetValueOrDefault(DatasetSplit.Test, 0);
 
-            // Compute dataset readiness / health score
             double healthScore = 100.0;
             string recommendedAction = "Dataset is balanced and ready for SAM 3 fine-tuning!";
 
             if (totalImages < 10)
             {
                 healthScore = Math.Min(totalImages * 10.0, 50.0);
-                recommendedAction = "Upload at least 15-20 images per category to begin fine-tuning.";
+                recommendedAction = "Upload at least 15-20 images across categories to begin fine-tuning.";
             }
             else if (val == 0)
             {
@@ -157,69 +122,108 @@ namespace SamTraining.Api.Controllers
                 return BadRequest(new { message = "No files uploaded." });
             }
 
+            ValidateOptionalJson(boundingBoxJson, nameof(boundingBoxJson));
+            ValidateOptionalJson(promptPointsJson, nameof(promptPointsJson));
+            ValidateOptionalJson(metadataJson, nameof(metadataJson));
+
             var category = await _unitOfWork.Categories.GetByIdAsync(categoryId, cancellationToken);
             if (category == null)
             {
                 return BadRequest(new { message = $"Category with ID {categoryId} does not exist." });
             }
 
-            var results = new List<DatasetImageResponse>();
+            var newEntities = new List<DatasetImage>();
+            var savedRelativePaths = new List<string>();
 
-            foreach (var file in files)
+            try
             {
-                if (file.Length == 0) continue;
-
-                var relativePath = await _storageService.SaveImageAsync(
-                    file.OpenReadStream(), file.FileName, file.ContentType, cancellationToken);
-
-                var datasetImage = new DatasetImage
+                foreach (var file in files)
                 {
-                    FileName = Path.GetFileName(relativePath),
-                    OriginalFileName = file.FileName,
-                    ContentType = file.ContentType,
-                    FileSizeBytes = file.Length,
-                    RelativePath = relativePath,
-                    CategoryId = categoryId,
-                    Split = split,
-                    Source = source,
-                    BoundingBoxJson = boundingBoxJson,
-                    PromptPointsJson = promptPointsJson,
-                    MetadataJson = metadataJson,
-                    Width = 800, // Default resolution estimation
-                    Height = 600,
-                    CreatedAtUtc = DateTime.UtcNow
-                };
+                    if (file.Length == 0) continue;
 
-                await _unitOfWork.DatasetImages.AddAsync(datasetImage, cancellationToken);
+                    using var ms = new MemoryStream();
+                    await file.CopyToAsync(ms, cancellationToken);
+                    var bytes = ms.ToArray();
+
+                    if (!ImageValidationHelper.TryValidateAndReadDimensions(bytes, out var imgInfo, out var validationError))
+                    {
+                        throw new ArgumentException($"File '{file.FileName}': {validationError}");
+                    }
+
+                    ms.Position = 0;
+                    var safeOriginalName = Path.GetFileNameWithoutExtension(Path.GetFileName(file.FileName)) + imgInfo.CanonicalExtension;
+                    var relativePath = await _storageService.SaveImageAsync(
+                        ms, safeOriginalName, imgInfo.CanonicalContentType, cancellationToken);
+                    savedRelativePaths.Add(relativePath);
+
+                    newEntities.Add(new DatasetImage
+                    {
+                        FileName = Path.GetFileName(relativePath),
+                        OriginalFileName = safeOriginalName,
+                        ContentType = imgInfo.CanonicalContentType,
+                        FileSizeBytes = bytes.Length,
+                        RelativePath = relativePath,
+                        CategoryId = categoryId,
+                        Split = split,
+                        Source = source,
+                        BoundingBoxJson = boundingBoxJson,
+                        PromptPointsJson = promptPointsJson,
+                        MetadataJson = metadataJson,
+                        Width = imgInfo.Width,
+                        Height = imgInfo.Height,
+                        CreatedAtUtc = DateTime.UtcNow
+                    });
+                }
+
+                if (newEntities.Count == 0)
+                {
+                    return BadRequest(new { message = "No non-empty valid image files were uploaded." });
+                }
+
+                // Single batch commit instead of committing inside the loop
+                await _unitOfWork.DatasetImages.AddRangeAsync(newEntities, cancellationToken);
                 await _unitOfWork.CommitAsync(cancellationToken);
-
-                results.Add(new DatasetImageResponse
-                {
-                    Id = datasetImage.Id,
-                    FileName = datasetImage.FileName,
-                    OriginalFileName = datasetImage.OriginalFileName,
-                    Url = _storageService.GetPublicUrl(datasetImage.RelativePath),
-                    FileSizeBytes = datasetImage.FileSizeBytes,
-                    Width = datasetImage.Width,
-                    Height = datasetImage.Height,
-                    CategoryId = datasetImage.CategoryId,
-                    CategoryName = category.Name,
-                    CategoryColor = category.ColorHex,
-                    Split = datasetImage.Split,
-                    Source = datasetImage.Source,
-                    BoundingBoxJson = datasetImage.BoundingBoxJson,
-                    PromptPointsJson = datasetImage.PromptPointsJson,
-                    MetadataJson = datasetImage.MetadataJson,
-                    CreatedAtUtc = datasetImage.CreatedAtUtc
-                });
             }
+            catch
+            {
+                // Clean up orphaned disk files if validation or DB commit failed
+                foreach (var path in savedRelativePaths)
+                {
+                    await _storageService.DeleteFileAsync(path, cancellationToken);
+                }
+                throw;
+            }
+
+            var results = newEntities.Select(datasetImage => new DatasetImageResponse
+            {
+                Id = datasetImage.Id,
+                FileName = datasetImage.FileName,
+                OriginalFileName = datasetImage.OriginalFileName,
+                Url = _storageService.GetPublicUrl(datasetImage.RelativePath),
+                FileSizeBytes = datasetImage.FileSizeBytes,
+                Width = datasetImage.Width,
+                Height = datasetImage.Height,
+                CategoryId = datasetImage.CategoryId,
+                CategoryName = category.Name,
+                CategoryColor = category.ColorHex,
+                Split = datasetImage.Split,
+                Source = datasetImage.Source,
+                BoundingBoxJson = datasetImage.BoundingBoxJson,
+                PromptPointsJson = datasetImage.PromptPointsJson,
+                MetadataJson = datasetImage.MetadataJson,
+                CreatedAtUtc = datasetImage.CreatedAtUtc
+            }).ToList();
 
             return Ok(results);
         }
 
         [HttpGet("raw/{**filePath}")]
+        [AllowAnonymous]
         public async Task<IActionResult> GetRawImage(string filePath, CancellationToken cancellationToken)
         {
+            // Explicit traversal check before opening stream
+            _ = _storageService.GetPhysicalPath(filePath);
+
             var stream = await _storageService.GetFileStreamAsync(filePath, cancellationToken);
             if (stream == null)
             {
@@ -234,6 +238,9 @@ namespace SamTraining.Api.Controllers
                 ".webp" => "image/webp",
                 _ => "application/octet-stream"
             };
+
+            Response.Headers["X-Content-Type-Options"] = "nosniff";
+            Response.Headers["Cache-Control"] = "public, max-age=3600";
 
             return File(stream, contentType);
         }
@@ -254,6 +261,40 @@ namespace SamTraining.Api.Controllers
             await _unitOfWork.CommitAsync(cancellationToken);
 
             return NoContent();
+        }
+
+        private DatasetImageResponse MapImageToDto(DatasetImage i) => new()
+        {
+            Id = i.Id,
+            FileName = i.FileName,
+            OriginalFileName = i.OriginalFileName,
+            Url = _storageService.GetPublicUrl(i.RelativePath),
+            MaskUrl = string.IsNullOrEmpty(i.MaskRelativePath) ? null : _storageService.GetPublicUrl(i.MaskRelativePath),
+            FileSizeBytes = i.FileSizeBytes,
+            Width = i.Width,
+            Height = i.Height,
+            CategoryId = i.CategoryId,
+            CategoryName = i.Category?.Name ?? "Unassigned",
+            CategoryColor = i.Category?.ColorHex ?? "#9CA3AF",
+            Split = i.Split,
+            Source = i.Source,
+            BoundingBoxJson = i.BoundingBoxJson,
+            PromptPointsJson = i.PromptPointsJson,
+            MetadataJson = i.MetadataJson,
+            CreatedAtUtc = i.CreatedAtUtc
+        };
+
+        private static void ValidateOptionalJson(string? json, string paramName)
+        {
+            if (string.IsNullOrWhiteSpace(json)) return;
+            try
+            {
+                using var _ = JsonDocument.Parse(json);
+            }
+            catch (JsonException)
+            {
+                throw new ArgumentException($"Field '{paramName}' contains malformed JSON.");
+            }
         }
     }
 }

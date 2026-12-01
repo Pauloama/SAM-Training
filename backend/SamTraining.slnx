@@ -2,4 +2,5 @@
   <Project Path="SamTraining.Api/SamTraining.Api.csproj" />
   <Project Path="SamTraining.Core/SamTraining.Core.csproj" />
   <Project Path="SamTraining.Infrastructure/SamTraining.Infrastructure.csproj" />
+  <Project Path="SamTraining.Tests/SamTraining.Tests.csproj" />
 </Solution>

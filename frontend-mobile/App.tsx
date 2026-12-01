@@ -1,11 +1,26 @@
-import React, { useState, useEffect } from 'react';
-import { View, StyleSheet, TouchableOpacity, Text, SafeAreaView, StatusBar } from 'react-native';
+import React, { useState, useEffect, useCallback } from 'react';
+import {
+  View,
+  StyleSheet,
+  TouchableOpacity,
+  Text,
+  SafeAreaView,
+  StatusBar,
+  Modal,
+  TextInput,
+  Alert,
+} from 'react-native';
 import DashboardScreen from './src/screens/DashboardScreen';
 import CaptureScreen from './src/screens/CaptureScreen';
 import DatasetScreen from './src/screens/DatasetScreen';
 import TrainingMonitorScreen from './src/screens/TrainingMonitorScreen';
 import InferenceScreen from './src/screens/InferenceScreen';
-import { mobileApi } from './src/services/api';
+import {
+  mobileApi,
+  getApiBaseUrl,
+  setApiBaseUrl,
+  getAuthToken,
+} from './src/services/api';
 
 export default function App() {
   const [currentTab, setCurrentTab] = useState<'home' | 'capture' | 'dataset' | 'training' | 'inference'>('home');
@@ -13,91 +28,103 @@ export default function App() {
   const [images, setImages] = useState<any[]>([]);
   const [stats, setStats] = useState<any>(null);
   const [jobs, setJobs] = useState<any[]>([]);
+  const [connectionError, setConnectionError] = useState<string | null>(null);
 
-  const loadData = async () => {
+  // Settings & Auth Modal for physical device Wi-Fi IP + JWT login
+  const [showSettings, setShowSettings] = useState<boolean>(false);
+  const [apiUrlInput, setApiUrlInput] = useState<string>(getApiBaseUrl());
+  const [username, setUsername] = useState<string>('admin');
+  const [password, setPassword] = useState<string>('FintechSam3!');
+
+  const loadData = useCallback(async () => {
     try {
+      if (!getAuthToken()) {
+        await mobileApi.login(username, password);
+      }
+
       const [cats, imgData, statsData, jobsData] = await Promise.all([
-        mobileApi.getCategories().catch(() => [
-          { id: '1', name: 'Credit Card', colorHex: '#10B981', imageCount: 12 },
-          { id: '2', name: 'Identity Document (RG/CNH)', colorHex: '#06B6D4', imageCount: 18 },
-          { id: '3', name: 'Fiscal Invoice / Receipt', colorHex: '#6366F1', imageCount: 9 },
-          { id: '4', name: 'Banknote / Currency', colorHex: '#F59E0B', imageCount: 15 },
-          { id: '5', name: 'Contract Signature Check', colorHex: '#EC4899', imageCount: 6 }
-        ]),
-        mobileApi.getImages().catch(() => ({ items: [] })),
-        mobileApi.getStats().catch(() => ({ totalImages: 60, trainCount: 48, validationCount: 12 })),
-        mobileApi.getTrainingJobs().catch(() => [
-          {
-            id: 'demo-job-1',
-            jobName: 'SAM3-Mobile-Run-v1',
-            baseModel: 'SAM-3-ViT-B',
-            status: 'Completed',
-            currentEpoch: 10,
-            epochs: 10,
-            bestAccuracy: 0.964,
-            bestMeanIoU: 0.892,
-            currentLoss: 0.1245,
-            totalSamples: 60,
-            createdAtUtc: new Date().toISOString()
-          }
-        ])
+        mobileApi.getCategories(),
+        mobileApi.getImages(),
+        mobileApi.getStats(),
+        mobileApi.getTrainingJobs(),
       ]);
 
-      setCategories(cats);
-      setImages(imgData.items || []);
+      setCategories(cats || []);
+      setImages(imgData?.items || []);
       setStats(statsData);
-      setJobs(jobsData);
-    } catch (err) {
-      console.warn('Could not load mobile data:', err);
+      setJobs(jobsData || []);
+      setConnectionError(null);
+    } catch (err: any) {
+      setConnectionError(err?.message || 'Unable to reach SAM 3 Backend API.');
     }
-  };
+  }, [username, password]);
 
   useEffect(() => {
     loadData();
-    const interval = setInterval(loadData, 6000);
+    const interval = setInterval(loadData, 15000);
     return () => clearInterval(interval);
-  }, []);
+  }, [loadData]);
+
+  const handleSaveSettings = async () => {
+    setApiBaseUrl(apiUrlInput);
+    try {
+      await mobileApi.login(username.trim(), password);
+      setShowSettings(false);
+      await loadData();
+    } catch (err: any) {
+      Alert.alert('Connection Failed', err.message || 'Check server IP and credentials.');
+    }
+  };
 
   return (
     <SafeAreaView style={styles.container}>
       <StatusBar barStyle="light-content" backgroundColor="#090D16" />
 
-      {/* Screen View */}
-      <View style={styles.content}>
-        {currentTab === 'home' && (
-          <DashboardScreen 
-            stats={stats} 
-            categories={categories} 
-            jobs={jobs} 
-            onNavigate={setCurrentTab} 
-          />
-        )}
-        {currentTab === 'capture' && (
-          <CaptureScreen 
-            categories={categories} 
-            onUploaded={loadData}
-            onNavigate={setCurrentTab}
-          />
-        )}
-        {currentTab === 'dataset' && (
-          <DatasetScreen 
-            images={images} 
-            onRefresh={loadData} 
-          />
-        )}
-        {currentTab === 'training' && (
-          <TrainingMonitorScreen 
-            jobs={jobs} 
-            stats={stats} 
-            onRefresh={loadData} 
-          />
-        )}
-        {currentTab === 'inference' && (
-          <InferenceScreen />
-        )}
+      {/* Explicit Offline / Connection Banner (replaces silent mock data masking) */}
+      {connectionError && (
+        <View style={styles.offlineBanner}>
+          <Text style={styles.offlineText} numberOfLines={2}>
+            ⚠️ Offline: {connectionError}
+          </Text>
+          <View style={{ flexDirection: 'row', gap: 8 }}>
+            <TouchableOpacity style={styles.bannerBtn} onPress={loadData}>
+              <Text style={styles.bannerBtnText}>Retry</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={styles.bannerBtn} onPress={() => setShowSettings(true)}>
+              <Text style={styles.bannerBtnText}>Server IP</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      )}
+
+      {/* Top Settings Trigger */}
+      <View style={styles.topUtilityBar}>
+        <Text style={styles.endpointLabel} numberOfLines={1}>
+          API: {getApiBaseUrl()}
+        </Text>
+        <TouchableOpacity onPress={() => setShowSettings(true)}>
+          <Text style={styles.configLink}>⚙️ Configure</Text>
+        </TouchableOpacity>
       </View>
 
-      {/* Fintech Bottom Tab Bar */}
+      {/* Active Screen */}
+      <View style={styles.content}>
+        {currentTab === 'home' && (
+          <DashboardScreen stats={stats} categories={categories} jobs={jobs} onNavigate={setCurrentTab} />
+        )}
+        {currentTab === 'capture' && (
+          <CaptureScreen categories={categories} onUploaded={loadData} onNavigate={setCurrentTab} />
+        )}
+        {currentTab === 'dataset' && (
+          <DatasetScreen images={images} onRefresh={loadData} />
+        )}
+        {currentTab === 'training' && (
+          <TrainingMonitorScreen jobs={jobs} stats={stats} onRefresh={loadData} />
+        )}
+        {currentTab === 'inference' && <InferenceScreen />}
+      </View>
+
+      {/* Bottom Tab Bar */}
       <View style={styles.tabBar}>
         <TouchableOpacity style={styles.tabBtn} onPress={() => setCurrentTab('home')}>
           <Text style={[styles.tabIcon, currentTab === 'home' && styles.tabActive]}>📊</Text>
@@ -124,6 +151,49 @@ export default function App() {
           <Text style={[styles.tabText, currentTab === 'inference' && styles.tabActiveText]}>Test</Text>
         </TouchableOpacity>
       </View>
+
+      {/* Server Endpoint & JWT Login Modal */}
+      <Modal visible={showSettings} transparent animationType="fade">
+        <View style={styles.modalOverlay}>
+          <View style={styles.modalCard}>
+            <Text style={styles.modalTitle}>API Endpoint & Auth</Text>
+            <Text style={styles.modalLabel}>Backend API URL (LAN IP for physical device):</Text>
+            <TextInput
+              style={styles.input}
+              value={apiUrlInput}
+              onChangeText={setApiUrlInput}
+              autoCapitalize="none"
+              placeholder="http://192.168.1.10:5000/api"
+              placeholderTextColor="#64748B"
+            />
+
+            <Text style={styles.modalLabel}>Username:</Text>
+            <TextInput
+              style={styles.input}
+              value={username}
+              onChangeText={setUsername}
+              autoCapitalize="none"
+            />
+
+            <Text style={styles.modalLabel}>Password:</Text>
+            <TextInput
+              style={styles.input}
+              value={password}
+              onChangeText={setPassword}
+              secureTextEntry
+            />
+
+            <View style={{ flexDirection: 'row', gap: 10, marginTop: 14 }}>
+              <TouchableOpacity style={styles.cancelBtn} onPress={() => setShowSettings(false)}>
+                <Text style={styles.cancelBtnText}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.saveBtn} onPress={handleSaveSettings}>
+                <Text style={styles.saveBtnText}>Connect & Sign In</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
     </SafeAreaView>
   );
 }
@@ -131,17 +201,89 @@ export default function App() {
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: '#090D16' },
   content: { flex: 1 },
+  topUtilityBar: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingHorizontal: 16,
+    paddingVertical: 6,
+    backgroundColor: '#0D1322',
+    borderBottomWidth: 1,
+    borderBottomColor: 'rgba(255,255,255,0.06)',
+  },
+  endpointLabel: { color: '#64748B', fontSize: 11, fontFamily: 'monospace', flex: 1, marginRight: 8 },
+  configLink: { color: '#10B981', fontSize: 12, fontWeight: '700' },
+  offlineBanner: {
+    backgroundColor: 'rgba(244, 63, 94, 0.16)',
+    borderBottomWidth: 1,
+    borderBottomColor: '#F43F5E',
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    gap: 8,
+  },
+  offlineText: { color: '#FDA4AF', fontSize: 12, flex: 1 },
+  bannerBtn: {
+    backgroundColor: 'rgba(255,255,255,0.1)',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 6,
+  },
+  bannerBtnText: { color: '#FFFFFF', fontSize: 11, fontWeight: '700' },
   tabBar: {
     flexDirection: 'row',
     backgroundColor: '#0F172A',
     borderTopWidth: 1,
     borderTopColor: 'rgba(255,255,255,0.08)',
     paddingVertical: 10,
-    paddingBottom: 16
+    paddingBottom: 16,
   },
   tabBtn: { flex: 1, alignItems: 'center' },
   tabIcon: { fontSize: 18, marginBottom: 4 },
   tabText: { fontSize: 11, color: '#64748B', fontWeight: '600' },
   tabActive: { transform: [{ scale: 1.15 }] },
-  tabActiveText: { color: '#10B981', fontWeight: '700' }
+  tabActiveText: { color: '#10B981', fontWeight: '700' },
+  modalOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.75)',
+    justifyContent: 'center',
+    padding: 20,
+  },
+  modalCard: {
+    backgroundColor: '#111827',
+    borderRadius: 16,
+    padding: 20,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.12)',
+  },
+  modalTitle: { color: '#FFFFFF', fontSize: 18, fontWeight: '800', marginBottom: 14 },
+  modalLabel: { color: '#94A3B8', fontSize: 12, marginBottom: 6, marginTop: 8 },
+  input: {
+    backgroundColor: '#090D16',
+    color: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.12)',
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    fontSize: 13,
+  },
+  cancelBtn: {
+    flex: 1,
+    backgroundColor: 'rgba(255,255,255,0.08)',
+    paddingVertical: 12,
+    borderRadius: 10,
+    alignItems: 'center',
+  },
+  cancelBtnText: { color: '#FFFFFF', fontWeight: '600' },
+  saveBtn: {
+    flex: 1,
+    backgroundColor: '#10B981',
+    paddingVertical: 12,
+    borderRadius: 10,
+    alignItems: 'center',
+  },
+  saveBtnText: { color: '#FFFFFF', fontWeight: '800' },
 });

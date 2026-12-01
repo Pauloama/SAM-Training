@@ -16,6 +16,7 @@ namespace SamTraining.Infrastructure.Repositories
         public IDatasetImageRepository DatasetImages { get; }
         public ITrainingJobRepository TrainingJobs { get; }
         public ITrainingMetricRepository TrainingMetrics { get; }
+        public ITrainingLogRepository TrainingLogs { get; }
         public IInferencePredictionRepository InferencePredictions { get; }
 
         public UnitOfWork(
@@ -24,6 +25,7 @@ namespace SamTraining.Infrastructure.Repositories
             IDatasetImageRepository datasetImages,
             ITrainingJobRepository trainingJobs,
             ITrainingMetricRepository trainingMetrics,
+            ITrainingLogRepository trainingLogs,
             IInferencePredictionRepository inferencePredictions)
         {
             _context = context ?? throw new ArgumentNullException(nameof(context));
@@ -31,6 +33,7 @@ namespace SamTraining.Infrastructure.Repositories
             DatasetImages = datasetImages;
             TrainingJobs = trainingJobs;
             TrainingMetrics = trainingMetrics;
+            TrainingLogs = trainingLogs;
             InferencePredictions = inferencePredictions;
         }
 

@@ -1,106 +1,132 @@
 import { Platform } from 'react-native';
 
-// On Android Emulator localhost is 10.0.2.2, on iOS simulator it's localhost
 const DEFAULT_URL = Platform.select({
   android: 'http://10.0.2.2:5000/api',
   ios: 'http://localhost:5000/api',
-  default: 'http://localhost:5000/api'
-});
+  default: 'http://localhost:5000/api',
+}) as string;
 
 export let API_BASE_URL = DEFAULT_URL;
+let authToken: string | null = null;
 
 export const setApiBaseUrl = (url: string) => {
-  API_BASE_URL = url.replace(/\/+$/, '');
+  API_BASE_URL = url.trim().replace(/\/+$/, '');
 };
 
+export const getApiBaseUrl = () => API_BASE_URL;
+
+export const setAuthToken = (token: string | null) => {
+  authToken = token;
+};
+
+export const getAuthToken = () => authToken;
+
+export const resolveAssetUrl = (relativeOrAbsoluteUrl?: string | null) => {
+  if (!relativeOrAbsoluteUrl) return '';
+  if (relativeOrAbsoluteUrl.startsWith('http://') || relativeOrAbsoluteUrl.startsWith('https://') || relativeOrAbsoluteUrl.startsWith('data:')) {
+    return relativeOrAbsoluteUrl;
+  }
+  const origin = API_BASE_URL.replace(/\/api$/, '');
+  return `${origin}${relativeOrAbsoluteUrl.startsWith('/') ? '' : '/'}${relativeOrAbsoluteUrl}`;
+};
+
+async function authFetch(path: string, options: RequestInit = {}) {
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    ...((options.headers as Record<string, string>) || {}),
+  };
+  if (authToken) {
+    headers['Authorization'] = `Bearer ${authToken}`;
+  }
+
+  const res = await fetch(`${API_BASE_URL}${path}`, { ...options, headers });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || err.message || `HTTP ${res.status}`);
+  }
+  if (res.status === 204) return null;
+  return res.json();
+}
+
 export const mobileApi = {
+  async login(username: string, password: string) {
+    const data = await authFetch('/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, password }),
+    });
+    if (data?.accessToken) {
+      authToken = data.accessToken;
+    }
+    return data;
+  },
+
   async getCategories() {
-    const res = await fetch(`${API_BASE_URL}/categories`);
-    if (!res.ok) throw new Error('Failed to fetch categories');
-    return res.json();
+    return authFetch('/categories');
   },
 
   async getStats() {
-    const res = await fetch(`${API_BASE_URL}/images/stats`);
-    if (!res.ok) throw new Error('Failed to fetch stats');
-    return res.json();
+    return authFetch('/images/stats');
   },
 
   async getImages(page = 1, pageSize = 20) {
-    const res = await fetch(`${API_BASE_URL}/images?page=${page}&pageSize=${pageSize}`);
-    if (!res.ok) throw new Error('Failed to fetch images');
-    return res.json();
+    return authFetch(`/images?page=${page}&pageSize=${pageSize}`);
   },
 
   async uploadImage(imageUri: string, categoryId: string, split: number = 0) {
     const formData = new FormData();
-    const filename = imageUri.split('/').pop() || `capture_${Date.now()}.jpg`;
-    
-    // In React Native FormData accepts an object with uri, type, and name
+    const rawName = imageUri.split('/').pop()?.split('?')[0] || `capture_${Date.now()}.jpg`;
+    const isPng = rawName.toLowerCase().endsWith('.png');
+
     formData.append('files', {
       uri: imageUri,
-      name: filename,
-      type: 'image/jpeg'
+      name: rawName,
+      type: isPng ? 'image/png' : 'image/jpeg',
     } as any);
 
     formData.append('categoryId', categoryId);
     formData.append('split', split.toString());
     formData.append('source', '1'); // Mobile
 
-    const res = await fetch(`${API_BASE_URL}/images/upload`, {
+    return authFetch('/images/upload', {
       method: 'POST',
       body: formData,
-      headers: {
-        'Accept': 'application/json'
-      }
     });
-
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.message || 'Mobile upload failed');
-    }
-    return res.json();
   },
 
   async getTrainingJobs() {
-    const res = await fetch(`${API_BASE_URL}/training/jobs`);
-    if (!res.ok) throw new Error('Failed to fetch jobs');
-    return res.json();
+    return authFetch('/training/jobs');
   },
 
   async startTraining(name: string, epochs: number = 10) {
-    const res = await fetch(`${API_BASE_URL}/training/jobs`, {
+    return authFetch('/training/jobs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         jobName: name,
-        epochs: epochs,
+        epochs,
         batchSize: 4,
-        learningRate: 0.0001,
+        learningRate: 0.0005,
         freezeBackbone: true,
-        baseModel: 'SAM-3-ViT-B'
-      })
+        baseModel: 'SAM-3-ViT-B',
+      }),
     });
-    if (!res.ok) throw new Error('Failed to enqueue training run');
-    return res.json();
   },
 
   async predictImage(imageUri: string) {
     const formData = new FormData();
-    const filename = imageUri.split('/').pop() || 'predict.jpg';
+    const rawName = imageUri.split('/').pop()?.split('?')[0] || 'predict.jpg';
+    const isPng = rawName.toLowerCase().endsWith('.png');
 
     formData.append('file', {
       uri: imageUri,
-      name: filename,
-      type: 'image/jpeg'
+      name: rawName,
+      type: isPng ? 'image/png' : 'image/jpeg',
     } as any);
 
-    const res = await fetch(`${API_BASE_URL}/inference/predict`, {
+    return authFetch('/inference/predict', {
       method: 'POST',
-      body: formData
+      body: formData,
     });
-
-    if (!res.ok) throw new Error('Mobile SAM 3 inference failed');
-    return res.json();
-  }
+  },
 };
