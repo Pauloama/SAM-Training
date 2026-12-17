@@ -320,7 +320,3 @@ sam-training/
 ```
 
 ---
-
-## Licença
-
-Nenhum arquivo de licença foi definido no repositório. Adicione um arquivo `LICENSE` antes de distribuir o projeto publicamente.
